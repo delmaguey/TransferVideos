@@ -6,6 +6,8 @@ using TransferVideos;
 using Microsoft.Extensions.Configuration;
 
 IConfiguration config = new ConfigurationBuilder()
+    .SetBasePath(AppContext.BaseDirectory)
+    .AddJsonFile("appsettings.json", optional: false)
     .AddUserSecrets<Item>()
     .Build();
 
@@ -14,9 +16,12 @@ string blob_connection_string = config["blob_connection_string"]
 string servicebus_connection_string = config["servicebus_connection_string"]
     ?? throw new InvalidOperationException("Missing user secret 'servicebus_connection_string'.");
 
-string container_name = "unprocessed";
-string strPath = "C:\\tmp3";
-string queue_name = "filequeue";
+string container_name = config["container_name"]
+    ?? throw new InvalidOperationException("Missing setting 'container_name' in appsettings.json.");
+string strPath = config["strPath"]
+    ?? throw new InvalidOperationException("Missing setting 'strPath' in appsettings.json.");
+string queue_name = config["queue_name"]
+    ?? throw new InvalidOperationException("Missing setting 'queue_name' in appsettings.json.");
 
 BlobServiceClient _client = new BlobServiceClient(blob_connection_string);
 BlobContainerClient _container_client = _client.GetBlobContainerClient(container_name);
@@ -35,7 +40,7 @@ foreach (string filename in filenames)
 
     Item item = new Item();
     item.ItemName = Path.GetFileName(filename);
-    item.ItemLocation = "https://appstore443443.blob.core.windows.net/unprocessed/" + Path.GetFileName(filename);
+    item.ItemLocation = _blob_client.Uri.ToString();
 
     ServiceBusMessage _message = new ServiceBusMessage(item.ToString());
     _message.ContentType = "application/json";

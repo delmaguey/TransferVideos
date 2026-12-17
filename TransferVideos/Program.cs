@@ -1,6 +1,8 @@
 using Azure.Messaging.ServiceBus;
 using Azure.Storage.Blobs;
+using Azure.Storage.Blobs.Models;
 using System.IO;
+using System.Security.Cryptography;
 using TransferVideos;
 
 using Microsoft.Extensions.Configuration;
@@ -31,6 +33,8 @@ try
         ?? throw new InvalidOperationException("Missing setting 'strPath' in appsettings.json.");
     string queue_name = config["queue_name"]
         ?? throw new InvalidOperationException("Missing setting 'queue_name' in appsettings.json.");
+    string processed_folder = config["processed_folder"]
+        ?? throw new InvalidOperationException("Missing setting 'processed_folder' in appsettings.json.");
 
     BlobServiceClient _client = new BlobServiceClient(blob_connection_string);
     BlobContainerClient _container_client = _client.GetBlobContainerClient(container_name);
@@ -41,18 +45,46 @@ try
     string[] filenames = Directory.GetFiles(strPath);
     logger.LogInformation("Found {FileCount} file(s) in {Path}", filenames.Length, strPath);
 
+    // GetFiles does not look into subfolders, so moved files are not picked up again.
+    string processedPath = Path.Combine(strPath, processed_folder);
+    Directory.CreateDirectory(processedPath);
+
     int failed = 0;
 
     foreach (string filename in filenames)
     {
-        bool uploaded = false;
+        string step = "upload";
         try
         {
             BlobClient _blob_client = _container_client.GetBlobClient(Path.GetFileName(filename));
 
-            logger.LogInformation("Uploading {File}", filename);
-            await _blob_client.UploadAsync(filename);
-            uploaded = true;
+            byte[] hash;
+            await using (FileStream stream = File.OpenRead(filename))
+            {
+                hash = await MD5.HashDataAsync(stream);
+            }
+
+            if (await _blob_client.ExistsAsync())
+            {
+                BlobProperties properties = await _blob_client.GetPropertiesAsync();
+                if (properties.ContentHash is null || !properties.ContentHash.SequenceEqual(hash))
+                {
+                    throw new InvalidOperationException(
+                        "A blob with this name already exists and its content is different or cannot be verified.");
+                }
+
+                logger.LogWarning("{File} is already in the container, skipping the upload", filename);
+            }
+            else
+            {
+                logger.LogInformation("Uploading {File}", filename);
+                await _blob_client.UploadAsync(filename, new BlobUploadOptions
+                {
+                    HttpHeaders = new BlobHttpHeaders { ContentHash = hash },
+                    // Never overwrite a blob that appeared after the check above.
+                    Conditions = new BlobRequestConditions { IfNoneMatch = Azure.ETag.All }
+                });
+            }
 
             Item item = new Item();
             item.ItemName = Path.GetFileName(filename);
@@ -60,21 +92,31 @@ try
 
             ServiceBusMessage _message = new ServiceBusMessage(item.ToString());
             _message.ContentType = "application/json";
+            step = "send";
             await _sender.SendMessageAsync(_message);
 
-            logger.LogInformation("Uploaded {File} and sent its message to {Queue}", filename, queue_name);
+            step = "move";
+            string destination = Path.Combine(processedPath, Path.GetFileName(filename));
+            if (File.Exists(destination))
+            {
+                destination = Path.Combine(processedPath,
+                    $"{Path.GetFileNameWithoutExtension(filename)}_{DateTime.Now:yyyyMMddHHmmssfff}{Path.GetExtension(filename)}");
+            }
+            File.Move(filename, destination);
+
+            logger.LogInformation("Processed {File}: message sent to {Queue}, file moved to {Destination}",
+                filename, queue_name, destination);
         }
         catch (Exception ex)
         {
             failed++;
-            if (uploaded)
+            string problem = step switch
             {
-                logger.LogError(ex, "{File} was uploaded, but its message was NOT sent to {Queue}", filename, queue_name);
-            }
-            else
-            {
-                logger.LogError(ex, "Failed to upload {File}", filename);
-            }
+                "upload" => "the upload failed",
+                "send" => "it was uploaded, but its message was NOT sent",
+                _ => "its message was sent, but it could NOT be moved (running again will send a duplicate)"
+            };
+            logger.LogError(ex, "Failed to process {File}: {Problem}", filename, problem);
         }
     }
 

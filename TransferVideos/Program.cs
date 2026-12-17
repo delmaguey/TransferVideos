@@ -7,11 +7,42 @@ using TransferVideos;
 
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+using Serilog;
+using ILogger = Microsoft.Extensions.Logging.ILogger;
+
+// The log folder is read before the logger exists. If appsettings.json cannot be read,
+// use the default here; the main block below loads it again and logs the error.
+string log_folder = "logs";
+try
+{
+    string? configured = new ConfigurationBuilder()
+        .SetBasePath(AppContext.BaseDirectory)
+        .AddJsonFile("appsettings.json", optional: false)
+        .Build()["log_folder"];
+
+    if (!string.IsNullOrWhiteSpace(configured))
+    {
+        log_folder = configured;
+    }
+}
+catch (Exception)
+{
+}
+
+// One log file per day; the 30 most recent files are kept.
+// A relative folder is placed next to the program; a full path is used as it is.
+var fileLogger = new LoggerConfiguration()
+    .WriteTo.File(
+        Path.Combine(AppContext.BaseDirectory, log_folder, "transfer-.log"),
+        rollingInterval: RollingInterval.Day,
+        retainedFileCountLimit: 30)
+    .CreateLogger();
 
 // Disposing the factory at exit flushes any pending log messages.
 using ILoggerFactory loggerFactory = LoggerFactory.Create(builder => builder
     .SetMinimumLevel(LogLevel.Information)
-    .AddSimpleConsole(options => options.TimestampFormat = "yyyy-MM-dd HH:mm:ss "));
+    .AddSimpleConsole(options => options.TimestampFormat = "yyyy-MM-dd HH:mm:ss ")
+    .AddSerilog(fileLogger, dispose: true));
 ILogger logger = loggerFactory.CreateLogger("TransferVideos");
 
 try

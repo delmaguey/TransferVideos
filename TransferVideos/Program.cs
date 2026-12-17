@@ -35,6 +35,10 @@ try
         ?? throw new InvalidOperationException("Missing setting 'queue_name' in appsettings.json.");
     string processed_folder = config["processed_folder"]
         ?? throw new InvalidOperationException("Missing setting 'processed_folder' in appsettings.json.");
+    if (!int.TryParse(config["max_parallel_uploads"], out int max_parallel_uploads) || max_parallel_uploads < 1)
+    {
+        throw new InvalidOperationException("Setting 'max_parallel_uploads' in appsettings.json must be a number of 1 or more.");
+    }
 
     BlobServiceClient _client = new BlobServiceClient(blob_connection_string);
     BlobContainerClient _container_client = _client.GetBlobContainerClient(container_name);
@@ -51,74 +55,78 @@ try
 
     int failed = 0;
 
-    foreach (string filename in filenames)
-    {
-        string step = "upload";
-        try
+    // The Azure clients are safe to share between parallel tasks.
+    await Parallel.ForEachAsync(filenames,
+        new ParallelOptions { MaxDegreeOfParallelism = max_parallel_uploads },
+        async (filename, _) =>
         {
-            BlobClient _blob_client = _container_client.GetBlobClient(Path.GetFileName(filename));
-
-            byte[] hash;
-            await using (FileStream stream = File.OpenRead(filename))
+            string step = "upload";
+            try
             {
-                hash = await MD5.HashDataAsync(stream);
-            }
+                BlobClient _blob_client = _container_client.GetBlobClient(Path.GetFileName(filename));
 
-            if (await _blob_client.ExistsAsync())
-            {
-                BlobProperties properties = await _blob_client.GetPropertiesAsync();
-                if (properties.ContentHash is null || !properties.ContentHash.SequenceEqual(hash))
+                byte[] hash;
+                await using (FileStream stream = File.OpenRead(filename))
                 {
-                    throw new InvalidOperationException(
-                        "A blob with this name already exists and its content is different or cannot be verified.");
+                    hash = await MD5.HashDataAsync(stream);
                 }
 
-                logger.LogWarning("{File} is already in the container, skipping the upload", filename);
-            }
-            else
-            {
-                logger.LogInformation("Uploading {File}", filename);
-                await _blob_client.UploadAsync(filename, new BlobUploadOptions
+                if (await _blob_client.ExistsAsync())
                 {
-                    HttpHeaders = new BlobHttpHeaders { ContentHash = hash },
-                    // Never overwrite a blob that appeared after the check above.
-                    Conditions = new BlobRequestConditions { IfNoneMatch = Azure.ETag.All }
-                });
+                    BlobProperties properties = await _blob_client.GetPropertiesAsync();
+                    if (properties.ContentHash is null || !properties.ContentHash.SequenceEqual(hash))
+                    {
+                        throw new InvalidOperationException(
+                            "A blob with this name already exists and its content is different or cannot be verified.");
+                    }
+
+                    logger.LogWarning("{File} is already in the container, skipping the upload", filename);
+                }
+                else
+                {
+                    logger.LogInformation("Uploading {File}", filename);
+                    await _blob_client.UploadAsync(filename, new BlobUploadOptions
+                    {
+                        HttpHeaders = new BlobHttpHeaders { ContentHash = hash },
+                        // Never overwrite a blob that appeared after the check above.
+                        Conditions = new BlobRequestConditions { IfNoneMatch = Azure.ETag.All }
+                    });
+                }
+
+                Item item = new Item();
+                item.ItemName = Path.GetFileName(filename);
+                item.ItemLocation = _blob_client.Uri.ToString();
+
+                ServiceBusMessage _message = new ServiceBusMessage(item.ToString());
+                _message.ContentType = "application/json";
+                step = "send";
+                await _sender.SendMessageAsync(_message);
+
+                step = "move";
+                string destination = Path.Combine(processedPath, Path.GetFileName(filename));
+                if (File.Exists(destination))
+                {
+                    destination = Path.Combine(processedPath,
+                        $"{Path.GetFileNameWithoutExtension(filename)}_{DateTime.Now:yyyyMMddHHmmssfff}{Path.GetExtension(filename)}");
+                }
+                File.Move(filename, destination);
+
+                logger.LogInformation("Processed {File}: message sent to {Queue}, file moved to {Destination}",
+                    filename, queue_name, destination);
+            }
+            catch (Exception ex)
+            {
+                Interlocked.Increment(ref failed);
+                string problem = step switch
+                {
+                    "upload" => "the upload failed",
+                    "send" => "it was uploaded, but its message was NOT sent",
+                    _ => "its message was sent, but it could NOT be moved (running again will send a duplicate)"
+                };
+                logger.LogError(ex, "Failed to process {File}: {Problem}", filename, problem);
             }
 
-            Item item = new Item();
-            item.ItemName = Path.GetFileName(filename);
-            item.ItemLocation = _blob_client.Uri.ToString();
-
-            ServiceBusMessage _message = new ServiceBusMessage(item.ToString());
-            _message.ContentType = "application/json";
-            step = "send";
-            await _sender.SendMessageAsync(_message);
-
-            step = "move";
-            string destination = Path.Combine(processedPath, Path.GetFileName(filename));
-            if (File.Exists(destination))
-            {
-                destination = Path.Combine(processedPath,
-                    $"{Path.GetFileNameWithoutExtension(filename)}_{DateTime.Now:yyyyMMddHHmmssfff}{Path.GetExtension(filename)}");
-            }
-            File.Move(filename, destination);
-
-            logger.LogInformation("Processed {File}: message sent to {Queue}, file moved to {Destination}",
-                filename, queue_name, destination);
-        }
-        catch (Exception ex)
-        {
-            failed++;
-            string problem = step switch
-            {
-                "upload" => "the upload failed",
-                "send" => "it was uploaded, but its message was NOT sent",
-                _ => "its message was sent, but it could NOT be moved (running again will send a duplicate)"
-            };
-            logger.LogError(ex, "Failed to process {File}: {Problem}", filename, problem);
-        }
-    }
+        });
 
     logger.LogInformation("Finished: {Succeeded} succeeded, {Failed} failed", filenames.Length - failed, failed);
     return failed == 0 ? 0 : 1;
